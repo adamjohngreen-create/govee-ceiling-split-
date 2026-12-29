@@ -6,34 +6,36 @@
         "description": "Pick a light that Home Assistant has already found.",
         "data": { "light": "Light", "name": "Name" }
       },
-      "manual": {
-        "title": "Split a ceiling light",
-        "description": "LAN Control must be on for this light in the Govee Home app.",
-        "data": { "host": "IP address", "name": "Name" }
+      "key": {
+        "title": "Govee API key",
+        "description": "This light only takes ring commands through Govee's cloud. In the Govee Home app, open your profile's settings and choose Apply for API Key. Govee emails it to you.",
+        "data": { "api_key": "API key" }
+      },
+      "reauth_confirm": {
+        "title": "Govee API key",
+        "description": "This light only takes ring commands through Govee's cloud. In the Govee Home app, open your profile's settings and choose Apply for API Key. Govee emails it to you.",
+        "data": { "api_key": "API key" }
       }
     },
-    "error": { "invalid_host": "That is not a valid IP address." },
-    "abort": { "already_configured": "This light is already set up." }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Adjust",
-        "data": { "panel_zone": "Main light's zone number", "panel_dimming": "How to dim the main light" },
-        "data_description": { "panel_dimming": "Change this if dimming the main light also dims the ring." }
-      }
-    }
-  },
-  "selector": {
-    "panel_dimming": {
-      "options": { "whole_light": "With the light's own brightness", "zone": "With the zone's brightness" }
+    "error": {
+      "invalid_auth": "Govee did not accept that key.",
+      "cannot_connect": "Could not reach Govee. Try again in a minute.",
+      "not_in_account": "The key works, but this light is not in that Govee account."
+    },
+    "abort": {
+      "already_configured": "This light is already set up.",
+      "no_lights": "No H60A1 light was found that is not set up yet. Turn on LAN Control for it in the Govee Home app and make sure it shows up in the Govee lights local integration.",
+      "reauth_successful": "The key was saved."
     }
   },
   "services": {
-    "test_zone": {
-      "name": "Test a zone",
-      "description": "Lights one zone red and turns the rest off, to find which number is the main light.",
-      "fields": { "zone": { "name": "Zone", "description": "Zone number, 1 to 14." } }
+    "send_command": {
+      "name": "Send a command",
+      "description": "Sends one raw command to this light, for troubleshooting.",
+      "fields": {
+        "route": { "name": "Route", "description": "Over the local network or through Govee's cloud." },
+        "command": { "name": "Command", "description": "Local: cmd and data. Cloud: type, instance and value." }
+      }
     }
   }
 }

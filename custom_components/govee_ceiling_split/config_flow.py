@@ -1,37 +1,40 @@
-"""Setup: pick a light Home Assistant already found, or type its address."""
+"""Setup: pick a light Home Assistant already found, and enter the API key once."""
 
 from __future__ import annotations
 
-from ipaddress import IPv4Address
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import (
-    ConfigEntry,
-    ConfigFlow,
-    ConfigFlowResult,
-    OptionsFlowWithReload,
-)
-from homeassistant.const import CONF_HOST, CONF_NAME
-from homeassistant.core import callback
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.const import CONF_API_KEY, CONF_HOST, CONF_NAME
 from homeassistant.helpers import selector
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .cloud import CloudAuthError, CloudError, ceiling_lights
 from .const import (
+    CONF_CLOUD_DEVICE,
     CONF_FINGERPRINT,
-    CONF_PANEL_DIMMING,
-    CONF_PANEL_ZONE,
-    DEFAULT_PANEL_ZONE,
-    DIM_WHOLE,
-    DIM_ZONE,
+    CONF_SEGMENTS,
     DOMAIN,
     SUPPORTED_SKU,
-    ZONES,
 )
 from .fixture import built_in_devices
 
-MANUAL = "manual"
 CONF_LIGHT = "light"
+
+KEY_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_API_KEY): selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        )
+    }
+)
+
+
+def _plain(identifier: str) -> str:
+    return identifier.replace(":", "").upper()
 
 
 class SplitConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -39,10 +42,31 @@ class SplitConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    def __init__(self) -> None:
+        self._title = ""
+        self._data: dict[str, Any] = {}
+
+    async def _check_key(self, key: str, fingerprint: str) -> tuple[dict, str | None]:
+        """Return the cloud details of this light, or an error."""
+        try:
+            lights = await ceiling_lights(async_get_clientsession(self.hass), key)
+        except CloudAuthError:
+            return {}, "invalid_auth"
+        except CloudError:
+            return {}, "cannot_connect"
+        for device, segments in lights.items():
+            if _plain(device) == _plain(fingerprint):
+                return {
+                    CONF_API_KEY: key,
+                    CONF_CLOUD_DEVICE: device,
+                    CONF_SEGMENTS: segments,
+                }, None
+        return {}, "not_in_account"
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Offer the H60A1 lights that are not split yet."""
+        """Offer the supported lights that are not split yet."""
         used = self._async_current_ids()
         found = {
             d.fingerprint: d
@@ -50,22 +74,17 @@ class SplitConfigFlow(ConfigFlow, domain=DOMAIN):
             if d.sku == SUPPORTED_SKU and d.fingerprint not in used
         }
         if not found:
-            return await self.async_step_manual()
-        if user_input is not None:
-            if user_input[CONF_LIGHT] == MANUAL:
-                return await self.async_step_manual()
-            if device := found.get(user_input[CONF_LIGHT]):
-                await self.async_set_unique_id(device.fingerprint)
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=user_input[CONF_NAME],
-                    data={CONF_HOST: device.ip, CONF_FINGERPRINT: device.fingerprint},
-                )
-        options = [
-            selector.SelectOptionDict(value=k, label=f"{d.sku} at {d.ip}")
-            for k, d in found.items()
-        ]
-        options.append(selector.SelectOptionDict(value=MANUAL, label="Type an address"))
+            return self.async_abort(reason="no_lights")
+        if user_input is not None and user_input[CONF_LIGHT] in found:
+            device = found[user_input[CONF_LIGHT]]
+            await self.async_set_unique_id(device.fingerprint)
+            self._abort_if_unique_id_configured()
+            self._title = user_input[CONF_NAME]
+            self._data = {CONF_HOST: device.ip, CONF_FINGERPRINT: device.fingerprint}
+            for entry in self._async_current_entries():
+                if key := entry.data.get(CONF_API_KEY):
+                    return await self.async_step_key({CONF_API_KEY: key})
+            return await self.async_step_key()
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
@@ -73,81 +92,57 @@ class SplitConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(
                         CONF_LIGHT, default=next(iter(found))
                     ): selector.SelectSelector(
-                        selector.SelectSelectorConfig(options=options)
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=k, label=f"{d.sku} at {d.ip}"
+                                )
+                                for k, d in found.items()
+                            ]
+                        )
                     ),
                     vol.Required(CONF_NAME, default="Ceiling light"): str,
                 }
             ),
         )
 
-    async def async_step_manual(
+    async def async_step_key(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Add a light by its address."""
-        errors: dict[str, str] = {}
+        """Ask for the API key."""
+        errors = {}
         if user_input is not None:
-            try:
-                host = str(IPv4Address(user_input[CONF_HOST].strip()))
-            except ValueError:
-                errors[CONF_HOST] = "invalid_host"
-            else:
-                self._async_abort_entries_match({CONF_HOST: host})
+            cloud, error = await self._check_key(
+                user_input[CONF_API_KEY].strip(), self._data[CONF_FINGERPRINT]
+            )
+            if error is None:
                 return self.async_create_entry(
-                    title=user_input[CONF_NAME], data={CONF_HOST: host}
+                    title=self._title, data=self._data | cloud
                 )
+            errors["base"] = error
         return self.async_show_form(
-            step_id="manual",
-            data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(
-                    {
-                        vol.Required(CONF_HOST): str,
-                        vol.Required(CONF_NAME, default="Ceiling light"): str,
-                    }
-                ),
-                user_input,
-            ),
-            errors=errors,
+            step_id="key", data_schema=KEY_SCHEMA, errors=errors
         )
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> SplitOptionsFlow:
-        """Return the options flow."""
-        return SplitOptionsFlow()
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Ask for a missing or refused key."""
+        return await self.async_step_reauth_confirm()
 
-
-class SplitOptionsFlow(OptionsFlowWithReload):
-    """Adjust for firmware that numbers or dims its zones differently."""
-
-    async def async_step_init(
+    async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Show the options."""
+        """Check and save the key."""
+        errors = {}
         if user_input is not None:
-            user_input[CONF_PANEL_ZONE] = int(user_input[CONF_PANEL_ZONE])
-            return self.async_create_entry(data=user_input)
-        current = self.config_entry.options
+            entry = self._get_reauth_entry()
+            cloud, error = await self._check_key(
+                user_input[CONF_API_KEY].strip(), entry.data[CONF_FINGERPRINT]
+            )
+            if error is None:
+                return self.async_update_reload_and_abort(entry, data_updates=cloud)
+            errors["base"] = error
         return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_PANEL_ZONE,
-                        default=current.get(CONF_PANEL_ZONE, DEFAULT_PANEL_ZONE),
-                    ): selector.NumberSelector(
-                        selector.NumberSelectorConfig(
-                            min=1, max=ZONES, step=1, mode="box"
-                        )
-                    ),
-                    vol.Required(
-                        CONF_PANEL_DIMMING,
-                        default=current.get(CONF_PANEL_DIMMING, DIM_WHOLE),
-                    ): selector.SelectSelector(
-                        selector.SelectSelectorConfig(
-                            options=[DIM_WHOLE, DIM_ZONE],
-                            translation_key=CONF_PANEL_DIMMING,
-                        )
-                    ),
-                }
-            ),
+            step_id="reauth_confirm", data_schema=KEY_SCHEMA, errors=errors
         )

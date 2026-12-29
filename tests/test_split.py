@@ -1,199 +1,212 @@
-import asyncio, base64, json
+import asyncio, json
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
-from govee_local_api.message import SegmentColorMessages
 from homeassistant.core import State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry, mock_restore_cache
-from custom_components.govee_ceiling_split import fixture as fx, protocol as p
+from custom_components.govee_ceiling_split import fixture as fx
+from custom_components.govee_ceiling_split.cloud import BASE
 from custom_components.govee_ceiling_split.const import DOMAIN
 
 RING, PANEL = "light.kitchen_ring", "light.kitchen_main_light"
+FP = "0F:6C:AA"
+CLOUD = {"api_key": "sekret", "cloud_device": FP, "segments": list(range(13))}
+CONTROL = BASE + "/device/control"
+DEVICES = {"code": 200, "data": [
+    {"sku": "H7076", "device": "11"},
+    {"sku": "H60A1", "device": FP, "capabilities": [{"instance": "segmentedColorRgb", "parameters": {"fields": [
+        {"fieldName": "segment", "elementRange": {"min": 0, "max": 12}}, {"fieldName": "rgb"}]}}]}]}
 
 
 @pytest.fixture(autouse=True)
-def _custom(enable_custom_integrations):
-    with patch.object(fx, "GAP", 0):
+def _custom(hass, enable_custom_integrations):
+    hass.config.components.add("govee_light_local")
+    with patch.multiple(fx, GAP=0, GATHER=0, RATE_LIMIT_WAIT=0):
         yield
 
 
 @pytest.fixture
-def sent():
+def lan():
     out = []
 
     async def send(self, *messages):
-        out.extend(json.loads(m)["msg"] for m in messages)
+        out.extend((m["cmd"], m["data"]) for m in (json.loads(x)["msg"] for x in messages))
         self._last_sent = fx.time.monotonic()
 
-    with patch.object(fx.Fixture, "_send", send):
+    with patch.object(fx.Fixture, "send_lan", send):
         yield out
 
 
-async def setup(hass, options=None, **data):
-    entry = MockConfigEntry(domain=DOMAIN, title="Kitchen", data={"host": "127.0.0.1", **data}, options=options or {})
+@pytest.fixture
+def web(aioclient_mock):
+    aioclient_mock.post(CONTROL, json={"code": 200})
+    return aioclient_mock
+
+
+def cloud(web):
+    out = []
+    for method, url, body, headers in web.mock_calls:
+        assert str(url).startswith(BASE) and headers["Govee-API-Key"] == "sekret"
+        if method.upper() == "POST":
+            c = body["payload"]["capability"]
+            assert body["payload"]["device"] == FP and c["value"]["segment"] == list(range(13))
+            out.append(c["value"].get("rgb", f"b{c['value'].get('brightness')}"))
+    return out
+
+
+async def setup(hass, data=CLOUD):
+    entry = MockConfigEntry(domain=DOMAIN, title="Kitchen", unique_id=FP, data={"host": "127.0.0.1", "fingerprint": FP, **data})
     entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
     return entry
 
 
 async def call(hass, svc, entity, **data):
     await hass.services.async_call("light", svc, {"entity_id": entity, **data}, blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
-def frames(msg):
-    return [base64.b64decode(c) for c in msg["data"]["command"]]
-
-
-def lamp(msgs):
-    """A pretend H60A1: returns power, master level and each zone's (rgb, kelvin)."""
-    zones, power, level = {}, None, None
-    for m in msgs:
-        if m["cmd"] == "turn":
-            power = m["data"]["value"]
-            continue
-        for f in frames(m):
-            assert len(f) == 20
-            x = 0
-            for b in f:
-                x ^= b
-            assert x == 0
-            if f[1] == 4:
-                level = f[2]
-            elif f[3] == 1:
-                for z in range(14):
-                    if int.from_bytes(f[12:19], "little") >> z & 1:
-                        zones[z + 1] = (tuple(f[4:7]), int.from_bytes(f[7:9], "big"))
-    return power, level, zones
-
-
-def test_frames_match_independent_sources():
-    # the H60A1 vector published in ha-govee-led-ble's tests
-    assert p.zone_white(range(1, 15), 3000, (255, 185, 105))[:19] == bytes.fromhex("33051501ffffff0bb8ffb969ff3f").ljust(19, b"\0")
-    assert p.zone_level((1, 2, 14), 40)[:7] == bytes.fromhex("33051502280320")
-    # the library behind the built-in integration
-    lib = json.loads(bytes(SegmentColorMessages(b"\xff\x1f", (1, 2, 3))))["msg"]["data"]["command"][0]
-    assert base64.b64decode(lib) == p.zone_rgb(range(1, 14), (1, 2, 3))
-
-
-async def test_nothing_is_sent_at_startup(hass, sent):
+async def test_full_story(hass, lan, web):
     await setup(hass)
-    assert sent == []
-    assert hass.states.get(RING).state == "off"
-
-
-async def test_parts_are_independent(hass, sent):
-    await setup(hass)
+    assert lan == [] and cloud(web) == []
+    # main light only: true white, local
     await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700)
-    power, level, zones = lamp(sent)
-    assert (power, level) == (1, 100)
-    assert zones[14] == ((255, 255, 255), 2700)
-    assert all(zones[z] == ((0, 0, 0), 0) for z in range(1, 14))
-    sent.clear()
+    half = [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 2700}), ("brightness", {"value": 100}), ("turn", {"value": 1})]
+    assert lan == half * 2
+    web.mock_calls.clear(); lan.clear()
+    # ring on: cloud only, the main light is not touched
     await call(hass, "turn_on", RING, rgb_color=[0, 0, 255], brightness_pct=100)
-    power, level, zones = lamp(sent)
-    assert power is None  # already on: no power command, so no flicker
-    assert zones[14] == ((255, 255, 255), 2700) and zones[1] == ((0, 0, 255), 0)
-    sent.clear()
+    assert lan == [] and cloud(web) == ["b100", 255]
+    web.mock_calls.clear()
+    # dimming the main light needs no cloud call
+    await call(hass, "turn_on", PANEL, brightness_pct=30)
+    assert lan == [("brightness", {"value": 30})] * 2 and cloud(web) == []
+    lan.clear()
+    # a new white puts the ring back afterwards
+    await call(hass, "turn_on", PANEL, color_temp_kelvin=4000)
+    assert lan[0][1]["colorTemInKelvin"] == 4000 and cloud(web) == [255]
+    web.mock_calls.clear(); lan.clear()
+    # main off, ring stays
     await call(hass, "turn_off", PANEL)
-    power, _, zones = lamp(sent)
-    assert power is None and zones[14] == ((0, 0, 0), 0) and zones[13] == ((0, 0, 255), 0)
+    assert lan == [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 0})] * 2 and cloud(web) == [255]
     assert hass.states.get(RING).state == "on" and hass.states.get(PANEL).state == "off"
-    sent.clear()
+    web.mock_calls.clear(); lan.clear()
+    # last one off: power off, no cloud
     await call(hass, "turn_off", RING)
-    assert lamp(sent)[0] == 0
+    assert lan == [("turn", {"value": 0})] * 2 and cloud(web) == []
+    lan.clear()
+    # main light alone afterwards: the ring's old colour is cleared
+    await call(hass, "turn_on", PANEL)
+    assert ("turn", {"value": 1}) in lan and cloud(web) == [0]
+    web.mock_calls.clear()
+    await call(hass, "turn_on", PANEL, color_temp_kelvin=3000)
+    assert cloud(web) == []
 
 
-async def test_dimming(hass, sent):
+async def test_ring_alone_from_off(hass, lan, web):
     await setup(hass)
     await call(hass, "turn_on", RING, rgb_color=[200, 0, 0], brightness=128)
-    await call(hass, "turn_on", PANEL, brightness_pct=30)
-    _, level, zones = lamp(sent)
-    assert level == 30 and zones[1][0] == (100, 0, 0)
+    assert lan[:2] == [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 0}), ("turn", {"value": 1})]
+    assert cloud(web) == ["b100", 100 << 16]
 
 
-async def test_zone_options(hass, sent):
-    await setup(hass, {"panel_zone": 1, "panel_dimming": "zone"})
-    await call(hass, "turn_on", PANEL, brightness_pct=30)
-    _, level, zones = lamp(sent)
-    assert level == 100 and zones[1][1] == 2700 and zones[14][0] == (0, 0, 0)
-    assert any(f[3] == 2 and f[4] == 30 and f[5] == 1 for m in sent if m["cmd"] == "ptReal" for f in frames(m))
+async def test_slider_drag_is_gathered(hass, lan, web):
+    await setup(hass)
+    with patch.object(fx, "GATHER", 0.05):
+        await asyncio.gather(*(call(hass, "turn_on", RING, rgb_color=[255, 0, 0], brightness=b) for b in range(5, 256, 10)))
+    assert cloud(web) == ["b100", 255 << 16]
 
 
-async def test_restores(hass, sent):
+async def test_errors(hass, lan, aioclient_mock):
+    entry = await setup(hass)
+    aioclient_mock.post(CONTROL, status=429)
+    with pytest.raises(HomeAssistantError, match="limiting"):
+        await call(hass, "turn_on", RING)
+    assert len(aioclient_mock.mock_calls) == 3
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(CONTROL, status=401)
+    with pytest.raises(HomeAssistantError, match="key") as err:
+        await call(hass, "turn_on", RING)
+    assert "sekret" not in str(err.value)
+    assert [f["context"]["source"] for f in hass.config_entries.flow.async_progress()] == ["reauth"]
+
+
+async def test_old_entry_asks_for_key(hass, lan, aioclient_mock):
+    """The entry made by 0.1.0 has no key."""
+    aioclient_mock.get(BASE + "/user/devices", status=401)
+    entry = await setup(hass, {})
+    [flow] = hass.config_entries.flow.async_progress()
+    assert flow["step_id"] == "reauth_confirm"
+    r = await hass.config_entries.flow.async_configure(flow["flow_id"], {"api_key": "bad"})
+    assert r["errors"] == {"base": "invalid_auth"}
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BASE + "/user/devices", json=DEVICES)
+    r = await hass.config_entries.flow.async_configure(flow["flow_id"], {"api_key": " sekret "})
+    assert r["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    assert {k: entry.data[k] for k in CLOUD} == CLOUD
+    assert hass.states.get(RING)
+
+
+async def test_add_lights(hass, lan, aioclient_mock):
+    second = {**DEVICES, "data": [*DEVICES["data"], {"sku": "H60A1", "device": "BB"}]}
+    aioclient_mock.get(BASE + "/user/devices", json=second)
+    devs = [SimpleNamespace(sku="H60A1", ip="10.0.0.1", fingerprint=FP), SimpleNamespace(sku="H60A1", ip="10.0.0.2", fingerprint="BB"),
+            SimpleNamespace(sku="H7076", ip="10.0.0.3", fingerprint="CC")]
+    built = MockConfigEntry(domain="govee_light_local"); built.runtime_data = SimpleNamespace(devices=devs)
+    flow = hass.config_entries.flow
+    with patch.object(hass.config_entries, "async_loaded_entries", return_value=[built]):
+        r = await flow.async_init(DOMAIN, context={"source": "user"})
+        r = await flow.async_configure(r["flow_id"], {"light": FP, "name": "Kitchen"})
+        assert r["step_id"] == "key"
+        r = await flow.async_configure(r["flow_id"], {"api_key": "sekret"})
+        assert r["type"] == "create_entry"
+        devs[0].ip = "10.0.0.50"
+        assert r["result"].runtime_data._address() == "10.0.0.50"
+        r = await flow.async_init(DOMAIN, context={"source": "user"})
+        r = await flow.async_configure(r["flow_id"], {"light": "BB", "name": "Hall"})
+        assert r["type"] == "create_entry" and r["data"]["cloud_device"] == "BB"  # key reused
+        r = await flow.async_init(DOMAIN, context={"source": "user"})
+        assert r["reason"] == "no_lights"
+
+
+async def test_restores(hass, lan, web):
     mock_restore_cache(hass, [State(RING, "on", {"brightness": 77, "color_mode": "rgb", "rgb_color": [1, 2, 3]})])
     await setup(hass)
     s = hass.states.get(RING)
-    assert s.state == "on" and s.attributes["brightness"] == 77 and s.attributes["rgb_color"] == (1, 2, 3)
-    assert sent == []
+    assert s.state == "on" and s.attributes["brightness"] == 77 and lan == [] and cloud(web) == []
 
 
-async def test_test_zone(hass, sent):
-    await setup(hass)
-    await hass.services.async_call(DOMAIN, "test_zone", {"entity_id": PANEL, "zone": 14}, blocking=True)
-    _, _, zones = lamp(sent)
-    assert zones[14][0] == (255, 0, 0) and zones[3][0] == (0, 0, 0)
-
-
-async def test_follows_builtin(hass, sent):
-    er.async_get(hass).async_get_or_create("light", "govee_light_local", "AA:BB", suggested_object_id="h60a1")
-    hass.states.async_set("light.h60a1", "off")
-    entry = await setup(hass, fingerprint="AA:BB")
-    await call(hass, "turn_on", RING)
-    await call(hass, "turn_on", PANEL)
+async def test_follows_builtin(hass, lan, web):
+    er.async_get(hass).async_get_or_create("light", "govee_light_local", FP, suggested_object_id="h60a1")
     hass.states.async_set("light.h60a1", "on")
-    await hass.async_block_till_done()
+    entry = await setup(hass)
+    await call(hass, "turn_on", PANEL); await call(hass, "turn_on", RING)
     entry.runtime_data._last_sent = float("-inf")
-    entry.runtime_data.stop(); entry.runtime_data.start()
-    sent.clear()
-    hass.states.async_set("light.h60a1", "off")
-    await hass.async_block_till_done()
-    assert hass.states.get(RING).state == hass.states.get(PANEL).state == "off"
-    hass.states.async_set("light.h60a1", "on")
-    await hass.async_block_till_done()
-    assert hass.states.get(RING).state == hass.states.get(PANEL).state == "on"
-    hass.states.async_set("light.h60a1", "unavailable")
-    await hass.async_block_till_done()
-    assert hass.states.get(RING).state == "on" and sent == []
-
-
-async def test_config_flow_picks_found_light(hass, sent):
-    dev = SimpleNamespace(sku="H60A1", ip="192.168.1.9", fingerprint="AA:BB")
-    other = SimpleNamespace(sku="H7076", ip="192.168.1.8", fingerprint="CC")
-    built = MockConfigEntry(domain="govee_light_local")
-    built.runtime_data = SimpleNamespace(devices=[dev, other])
-    with patch.object(hass.config_entries, "async_loaded_entries", return_value=[built]):
-        r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
-        assert r["step_id"] == "user"
-        r = await hass.config_entries.flow.async_configure(r["flow_id"], {"light": "AA:BB", "name": "Kitchen"})
-        assert r["type"] == "create_entry" and r["data"] == {"host": "192.168.1.9", "fingerprint": "AA:BB"}
+    for state, want in (("off", "off"), ("on", "on"), ("unavailable", "on")):
+        hass.states.async_set("light.h60a1", state)
         await hass.async_block_till_done()
-        dev.ip = "192.168.1.50"
-        assert r["result"].runtime_data._address() == "192.168.1.50"
+        assert hass.states.get(RING).state == hass.states.get(PANEL).state == want
 
 
-async def test_manual_and_options_flow(hass, sent):
-    r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
-    assert r["step_id"] == "manual"
-    r = await hass.config_entries.flow.async_configure(r["flow_id"], {"host": "nope", "name": "Kitchen"})
-    assert r["errors"] == {"host": "invalid_host"}
-    r = await hass.config_entries.flow.async_configure(r["flow_id"], {"host": "10.0.0.2", "name": "Kitchen"})
-    entry = r["result"]
-    await hass.async_block_till_done()
-    o = await hass.config_entries.options.async_init(entry.entry_id)
-    o = await hass.config_entries.options.async_configure(o["flow_id"], {"panel_zone": 3, "panel_dimming": "zone"})
-    await hass.async_block_till_done()
-    assert entry.runtime_data.panel_zones == (3,)
-    assert await hass.config_entries.async_unload(entry.entry_id)
+async def test_send_command(hass, lan, web):
+    await setup(hass)
+    base = {"entity_id": PANEL}
+    await hass.services.async_call(DOMAIN, "send_command", {**base, "route": "local", "command": {"cmd": "turn", "data": {"value": 1}}}, blocking=True)
+    assert lan == [("turn", {"value": 1})]
+    await hass.services.async_call(DOMAIN, "send_command", {**base, "route": "cloud", "command": {"type": "t", "instance": "i", "value": {"segment": list(range(13)), "rgb": 5}}}, blocking=True)
+    assert cloud(web) == [5]
 
 
-async def test_real_udp(hass, socket_enabled):
+async def test_real_udp(hass, socket_enabled, web):
     got = []
 
     class Lamp(asyncio.DatagramProtocol):
         def datagram_received(self, data, addr):
-            got.append(json.loads(data)["msg"])
+            got.append(json.loads(data)["msg"]["cmd"])
 
     t, _ = await hass.loop.create_datagram_endpoint(Lamp, local_addr=("127.0.0.1", 0))
     with patch.object(fx, "COMMAND_PORT", t.get_extra_info("sockname")[1]):
@@ -201,5 +214,4 @@ async def test_real_udp(hass, socket_enabled):
         await call(hass, "turn_on", PANEL)
         await asyncio.sleep(0.05)
     t.close()
-    assert [m["cmd"] for m in got] == ["ptReal", "turn", "ptReal", "ptReal"]
-    assert lamp(got)[2][14][1] == 2700
+    assert got == ["colorwc", "brightness", "turn"] * 2

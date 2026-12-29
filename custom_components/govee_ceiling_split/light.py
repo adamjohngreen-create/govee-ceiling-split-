@@ -16,14 +16,16 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import SplitConfigEntry
-from .const import DOMAIN, MAX_KELVIN, MIN_KELVIN, SUPPORTED_SKU, ZONES
-from .fixture import Fixture, Part
+from .cloud import CloudError
+from .const import DOMAIN, MAX_KELVIN, MIN_KELVIN, SUPPORTED_SKU
+from .fixture import Fixture, Part, lan_message
 
 
 async def async_setup_entry(
@@ -40,9 +42,12 @@ async def async_setup_entry(
         ]
     )
     entity_platform.async_get_current_platform().async_register_entity_service(
-        "test_zone",
-        {vol.Required("zone"): vol.All(vol.Coerce(int), vol.Range(1, ZONES))},
-        "async_test_zone",
+        "send_command",
+        {
+            vol.Required("route"): vol.In(["local", "cloud"]),
+            vol.Required("command"): dict,
+        },
+        "async_send_command",
     )
 
 
@@ -51,7 +56,7 @@ class SplitLight(RestoreEntity, LightEntity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_assumed_state = True  # the light does not report its zones over the LAN
+    _attr_assumed_state = True  # the light does not report its parts separately
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
     _attr_min_color_temp_kelvin = MIN_KELVIN
     _attr_max_color_temp_kelvin = MAX_KELVIN
@@ -61,6 +66,7 @@ class SplitLight(RestoreEntity, LightEntity):
     ) -> None:
         self._fixture = fixture
         self._part = part
+        self._key = key
         self._attr_name = name
         self._attr_icon = "mdi:circle-outline" if key == "ring" else "mdi:ceiling-light"
         self._attr_unique_id = f"{entry.entry_id}_{key}"
@@ -113,6 +119,7 @@ class SplitLight(RestoreEntity, LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn this part on, leaving the other as it is."""
+        was_on = self._part.on
         if ATTR_BRIGHTNESS in kwargs:
             self._part.level = kwargs[ATTR_BRIGHTNESS]
         if ATTR_RGB_COLOR in kwargs:
@@ -122,12 +129,31 @@ class SplitLight(RestoreEntity, LightEntity):
             self._part.kelvin = max(
                 MIN_KELVIN, min(MAX_KELVIN, int(kwargs[ATTR_COLOR_TEMP_KELVIN]))
             )
-        await self._fixture.switch(self._part, True)
+        if self._key == "ring":
+            await self._fixture.set_ring(True)
+        else:
+            only_dimmed = was_on and set(kwargs) == {ATTR_BRIGHTNESS}
+            await self._fixture.set_panel(True, recolour=not only_dimmed)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn this part off, leaving the other as it is."""
-        await self._fixture.switch(self._part, False)
+        if self._key == "ring":
+            await self._fixture.set_ring(False)
+        else:
+            await self._fixture.set_panel(False)
 
-    async def async_test_zone(self, zone: int) -> None:
-        """Light a single zone red."""
-        await self._fixture.test_zone(zone)
+    async def async_send_command(self, route: str, command: dict[str, Any]) -> None:
+        """Send one raw command, for troubleshooting."""
+        try:
+            if route == "local":
+                await self._fixture.send_lan(
+                    lan_message(command["cmd"], command["data"])
+                )
+            else:
+                await self._fixture.cloud.command(
+                    command["type"], command["instance"], command["value"]
+                )
+        except KeyError as err:
+            raise HomeAssistantError(f"The command has no {err}") from err
+        except CloudError as err:
+            raise HomeAssistantError(str(err)) from err

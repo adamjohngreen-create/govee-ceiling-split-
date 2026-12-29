@@ -1,13 +1,15 @@
-test_zone:
+send_command:
   target:
     entity:
       integration: govee_ceiling_split
       domain: light
   fields:
-    zone:
+    route:
       required: true
       selector:
-        number:
-          min: 1
-          max: 14
-          mode: box
+        select:
+          options: [local, cloud]
+    command:
+      required: true
+      selector:
+        object:

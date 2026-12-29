@@ -1,10 +1,16 @@
-"""What one ceiling light should show, and how it is sent there."""
+"""What one ceiling light should show, and how it is sent there.
+
+The main light is set over the local network, which only knows the light as a
+whole. This model ignores ring commands sent that way, so those go through
+Govee's cloud.
+"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 import logging
 import time
 
@@ -15,33 +21,55 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util.color import color_temperature_to_rgb
 
-from . import protocol
-from .const import BUILT_IN_DOMAIN, DIM_WHOLE, ZONES
+from .cloud import CloudAuthError, CloudError, CloudRateLimited, CloudRing
+from .const import BUILT_IN_DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+type RGB = tuple[int, int, int]
+
+BLACK: RGB = (0, 0, 0)
 COMMAND_PORT = 4003
 GAP = 0.15
+# Gathers quick changes, such as a dragged slider, into one cloud command.
+GATHER = 0.4
+RATE_LIMIT_WAIT = 20.0
+ATTEMPTS = 3
 # The built-in integration only polls, so its state lags behind our commands.
 SETTLE = 20.0
 
 
 @dataclass
 class Part:
-    """The wanted state of the ring or the panel."""
+    """The wanted state of the ring or the main light."""
 
     on: bool = False
     level: int = 255
-    rgb: protocol.RGB | None = None
+    rgb: RGB | None = None
     kelvin: int = 2700
 
-    @property
-    def preview(self) -> protocol.RGB:
-        """The colour, or the nearest RGB to the chosen white."""
-        if self.rgb is not None:
-            return self.rgb
-        r, g, b = color_temperature_to_rgb(self.kelvin)
-        return (round(r), round(g), round(b))
+
+def lan_message(cmd: str, data: dict) -> bytes:
+    """Encode one local network message."""
+    return json.dumps({"msg": {"cmd": cmd, "data": data}}).encode()
+
+
+def power(on: bool) -> bytes:
+    """Switch the whole light."""
+    return lan_message("turn", {"value": int(on)})
+
+
+def colour(rgb: RGB, kelvin: int = 0) -> bytes:
+    """Set a colour, or true white when kelvin is given."""
+    r, g, b = rgb
+    return lan_message(
+        "colorwc", {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": kelvin}
+    )
+
+
+def brightness(level: int) -> bytes:
+    """Set the brightness from Home Assistant's 0-255 scale."""
+    return lan_message("brightness", {"value": max(1, round(level / 255 * 100))})
 
 
 def built_in_devices(hass: HomeAssistant) -> list:
@@ -63,22 +91,24 @@ class Fixture:
         self,
         hass: HomeAssistant,
         host: str,
-        fingerprint: str | None,
-        panel_zone: int,
-        dimming: str,
+        fingerprint: str,
+        cloud: CloudRing,
+        key_refused: Callable[[], None],
     ) -> None:
         self.hass = hass
         self.host = host
         self.fingerprint = fingerprint
-        self.panel_zones = (panel_zone,)
-        self.ring_zones = tuple(z for z in range(1, ZONES + 1) if z != panel_zone)
-        self.dimming = dimming
+        self.cloud = cloud
+        self._key_refused = key_refused
         self.ring = Part()
         self.panel = Part()
         self._powered = False
         self._before_off = (False, True)
+        self._ring_shown: RGB | None = None  # None: not known
+        self._ring_full = False
         self._last_sent = float("-inf")
-        self._lock = asyncio.Lock()
+        self._lan_lock = asyncio.Lock()
+        self._ring_lock = asyncio.Lock()
         self._listeners: list[Callable[[], None]] = []
         self._unsub: list[CALLBACK_TYPE] = []
         self._pending: CALLBACK_TYPE | None = None
@@ -101,8 +131,6 @@ class Fixture:
     @property
     def linked_entity(self) -> str | None:
         """The built-in integration's entity for this same light."""
-        if not self.fingerprint:
-            return None
         return er.async_get(self.hass).async_get_entity_id(
             "light", BUILT_IN_DOMAIN, self.fingerprint
         )
@@ -150,96 +178,136 @@ class Fixture:
             return
         self._notify()
 
-    # -- sending ---------------------------------------------------------
+    # -- local network ---------------------------------------------------
 
     def _address(self) -> str:
         """Follow the light when the router gives it a new address."""
-        if self.fingerprint:
-            for device in built_in_devices(self.hass):
-                if getattr(device, "fingerprint", None) == self.fingerprint:
-                    return getattr(device, "ip", None) or self.host
+        for device in built_in_devices(self.hass):
+            if getattr(device, "fingerprint", None) == self.fingerprint:
+                return getattr(device, "ip", None) or self.host
         return self.host
 
-    async def _send(self, *messages: bytes) -> None:
+    async def send_lan(self, *messages: bytes) -> None:
+        """Send messages to the light, spaced so that it keeps up."""
         host = self._address()
-        try:
-            transport, _ = await self.hass.loop.create_datagram_endpoint(
-                asyncio.DatagramProtocol, remote_addr=(host, COMMAND_PORT)
-            )
-        except OSError as err:
-            raise HomeAssistantError(f"Could not reach the light at {host}: {err}") from err
-        try:
-            for item in messages:
-                _LOGGER.debug("To %s: %s", host, item)
-                transport.sendto(item)
-                self._last_sent = time.monotonic()
-                await asyncio.sleep(GAP)
-        finally:
-            transport.close()
+        async with self._lan_lock:
+            try:
+                transport, _ = await self.hass.loop.create_datagram_endpoint(
+                    asyncio.DatagramProtocol, remote_addr=(host, COMMAND_PORT)
+                )
+            except OSError as err:
+                raise HomeAssistantError(
+                    f"Could not reach the light at {host}: {err}"
+                ) from err
+            try:
+                for item in messages:
+                    _LOGGER.debug("To %s: %s", host, item)
+                    transport.sendto(item)
+                    self._last_sent = time.monotonic()
+                    await asyncio.sleep(GAP)
+            finally:
+                transport.close()
 
-    def picture(self) -> bytes:
-        """Everything the light should show, in one packet."""
-        ring, panel = self.ring, self.panel
-        frames: list[bytes] = []
-
-        # The ring ignores the light's own brightness, so its colour is scaled.
-        shade = ring.level / 255 if ring.on else 0
-        frames.append(
-            protocol.zone_rgb(
-                self.ring_zones, tuple(round(c * shade) for c in ring.preview)
-            )
-        )
-
+    def _panel_colour(self) -> bytes:
+        panel = self.panel
         if not panel.on:
-            frames.append(protocol.zone_rgb(self.panel_zones, (0, 0, 0)))
-        elif panel.rgb is not None:
-            frames.append(protocol.zone_rgb(self.panel_zones, panel.rgb))
-        else:
-            frames.append(
-                protocol.zone_white(self.panel_zones, panel.kelvin, panel.preview)
-            )
+            return colour(BLACK)
+        if panel.rgb is not None:
+            return colour(panel.rgb)
+        return colour(BLACK, panel.kelvin)
 
-        percent = max(1, round(panel.level / 255 * 100)) if panel.on else 100
-        if self.dimming == DIM_WHOLE:
-            frames.append(protocol.whole_level(percent))
-        else:
-            frames.append(protocol.whole_level(100))
-            frames.append(protocol.zone_level(self.panel_zones, percent))
-        return protocol.zones_message(frames)
+    # -- cloud -----------------------------------------------------------
 
-    async def apply(self) -> None:
-        """Send the wanted state. Sent twice, because UDP can lose a packet."""
-        async with self._lock:
-            if not (self.ring.on or self.panel.on):
-                self._powered = False
-                await self._send(protocol.power(False), protocol.power(False))
-                return
-            picture = self.picture()
-            if self._powered:
-                await self._send(picture, picture)
-            else:
-                # Painting first avoids a flash of whatever was showing before.
-                self._powered = True
-                await self._send(picture, protocol.power(True), picture, picture)
+    def ring_colour(self) -> RGB:
+        """The ring's colour with its brightness mixed in."""
+        ring = self.ring
+        if not ring.on:
+            return BLACK
+        rgb = ring.rgb or color_temperature_to_rgb(ring.kelvin)
+        r, g, b = (round(c * ring.level / 255) for c in rgb)
+        return (r, g, b)
 
-    async def switch(self, part: Part, on: bool) -> None:
-        """Turn one part on or off, leaving the other alone."""
-        if not on and part.on:
-            self._before_off = (self.ring.on, self.panel.on)
-        part.on = on
+    async def sync_ring(self) -> None:
+        """Bring the ring to its wanted colour, if it may differ."""
+        async with self._ring_lock:
+            await asyncio.sleep(GATHER)
+            for attempt in range(1, ATTEMPTS + 1):
+                wanted = self.ring_colour()
+                if not self._powered or wanted == self._ring_shown:
+                    return
+                try:
+                    if wanted != BLACK and not self._ring_full:
+                        await self.cloud.full_brightness()
+                        self._ring_full = True
+                    await self.cloud.colour(wanted)
+                except CloudRateLimited:
+                    if attempt == ATTEMPTS:
+                        raise
+                    await asyncio.sleep(RATE_LIMIT_WAIT)
+                else:
+                    self._ring_shown = wanted
+                    self._last_sent = time.monotonic()
+                    return
+
+    async def _sync_ring_or_raise(self) -> None:
+        try:
+            await self.sync_ring()
+        except CloudError as err:
+            if isinstance(err, CloudAuthError):
+                self._key_refused()
+            raise HomeAssistantError(f"The ring did not change: {err}") from err
+
+    async def _sync_ring_quietly(self) -> None:
+        try:
+            await self._sync_ring_or_raise()
+        except HomeAssistantError as err:
+            _LOGGER.warning("%s", err)
+
+    # -- changes ---------------------------------------------------------
+
+    async def set_panel(self, on: bool, recolour: bool = True) -> None:
+        """Send the main light, then put the ring back if that disturbed it."""
+        if self.panel.on and not on:
+            self._before_off = (self.ring.on, True)
+        self.panel.on = on
         self._notify()
-        await self.apply()
-
-    async def test_zone(self, zone: int) -> None:
-        """Light one zone red and the rest off, to find the panel's number."""
-        async with self._lock:
-            rest = [z for z in range(1, ZONES + 1) if z != zone]
-            picture = protocol.zones_message(
-                [
-                    protocol.zone_rgb(rest, (0, 0, 0)),
-                    protocol.zone_rgb([zone], (255, 0, 0)),
-                    protocol.whole_level(100),
-                ]
-            )
+        if not on and not self.ring.on:
+            self._powered = False
+            await self.send_lan(power(False), power(False))
+            return
+        messages = []
+        if recolour or not on:
+            messages.append(self._panel_colour())
+        if on:
+            messages.append(brightness(self.panel.level))
+        if not self._powered:
+            messages.append(power(True))
             self._powered = True
-            await self._send(protocol.power(True), picture, picture)
+        # Repeated, because the local network can lose a message.
+        await self.send_lan(*messages, *messages)
+        if recolour or not on:
+            ring_was = self._ring_shown
+            if self.ring.on:
+                self._ring_shown = None
+            if self.ring.on or ring_was != BLACK:
+                self.hass.async_create_background_task(
+                    self._sync_ring_quietly(), "govee_ceiling_split ring"
+                )
+
+    async def set_ring(self, on: bool) -> None:
+        """Send the ring, leaving the main light alone."""
+        if self.ring.on and not on:
+            self._before_off = (True, self.panel.on)
+        self.ring.on = on
+        self._notify()
+        if not on and not self.panel.on:
+            self._powered = False
+            await self.send_lan(power(False), power(False))
+            return
+        if not self._powered:
+            # Black first, so the main light does not flash up.
+            self._powered = True
+            self._ring_shown = None
+            messages = (self._panel_colour(), power(True))
+            await self.send_lan(*messages, *messages)
+        await self._sync_ring_or_raise()
