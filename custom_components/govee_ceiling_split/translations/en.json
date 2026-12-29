@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Split a ceiling light",
+        "description": "Pick a light that Home Assistant has already found.",
+        "data": { "light": "Light", "name": "Name" }
+      },
+      "manual": {
+        "title": "Split a ceiling light",
+        "description": "LAN Control must be on for this light in the Govee Home app.",
+        "data": { "host": "IP address", "name": "Name" }
+      }
+    },
+    "error": { "invalid_host": "That is not a valid IP address." },
+    "abort": { "already_configured": "This light is already set up." }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Adjust",
+        "data": { "panel_zone": "Main light's zone number", "panel_dimming": "How to dim the main light" },
+        "data_description": { "panel_dimming": "Change this if dimming the main light also dims the ring." }
+      }
+    }
+  },
+  "selector": {
+    "panel_dimming": {
+      "options": { "whole_light": "With the light's own brightness", "zone": "With the zone's brightness" }
+    }
+  },
+  "services": {
+    "test_zone": {
+      "name": "Test a zone",
+      "description": "Lights one zone red and turns the rest off, to find which number is the main light.",
+      "fields": { "zone": { "name": "Zone", "description": "Zone number, 1 to 14." } }
+    }
+  }
+}

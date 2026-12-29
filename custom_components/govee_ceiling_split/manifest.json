@@ -1,0 +1,18 @@
+{
+  "domain": "govee_ceiling_split",
+  "name": "Govee Ceiling Split",
+  "after_dependencies": [
+    "govee_light_local"
+  ],
+  "codeowners": [
+    "@adamjohngreen-create"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/adamjohngreen-create/govee-ceiling-split-",
+  "integration_type": "device",
+  "iot_class": "assumed_state",
+  "issue_tracker": "https://github.com/adamjohngreen-create/govee-ceiling-split-/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

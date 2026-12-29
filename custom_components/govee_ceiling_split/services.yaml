@@ -1,0 +1,13 @@
+test_zone:
+  target:
+    entity:
+      integration: govee_ceiling_split
+      domain: light
+  fields:
+    zone:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 14
+          mode: box
