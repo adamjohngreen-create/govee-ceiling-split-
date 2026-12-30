@@ -258,38 +258,135 @@ async def test_real_udp(hass, socket_enabled, web):
     assert got == ["colorwc", "brightness", "turn"] * 2
 
 
-def levels(lan):
-    return [d["value"] for c, d in lan if c == "brightness"]
+@pytest.fixture
+def wire(hass, web):
+    """Everything the light gets, in order: (time, what, value)."""
+    out = []
+
+    class Transport:
+        def sendto(self, data):
+            m = json.loads(data)["msg"]
+            out.append((fx.time.monotonic(), m["cmd"], m["data"].get("value", m["data"].get("colorTemInKelvin"))))
+
+        def close(self):
+            pass
+
+    async def open_(self):
+        return Transport()
+
+    async def colour(self, rgb):
+        await asyncio.sleep(0.05)
+        out.append((fx.time.monotonic(), "ring", rgb))
+
+    async def full(self):
+        pass
+
+    from custom_components.govee_ceiling_split.cloud import CloudRing
+    with patch.object(fx.Fixture, "_open", open_), patch.object(CloudRing, "colour", colour), patch.object(CloudRing, "full_brightness", full):
+        yield out
 
 
-async def test_fade_in_from_ring(hass, lan, web):
-    await setup(hass)
-    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
-    lan.clear(); web.mock_calls.clear()
-    with patch.object(fx, "FADE_STEP", 0.005):
-        await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700, transition=0.4)
-    assert lan[0] == ("brightness", {"value": 1}) and lan[1] == white(2700, 1)[0]  # dim before white
-    v = levels(lan)
-    assert v == sorted(v) and v[-2:] == [100, 100] and len(set(v)) > 30
-    assert max(b - a for a, b in zip(v, v[1:])) <= 8
-    assert cloud(web) == [] and states(hass) == ("on", "off")
-    lan.clear()
-    with patch.object(fx, "FADE_STEP", 0.005):
-        await call(hass, "turn_on", PANEL, brightness_pct=30, transition=0.2)
-    v = levels(lan)
-    assert v == sorted(v, reverse=True) and v[-1] == 30 and {c for c, _ in lan} == {"brightness"}
-    lan.clear()
-    with patch.object(fx, "FADE_STEP", 0.005):
-        await call(hass, "turn_off", PANEL, transition=0.2)
-    assert levels(lan)[-1] == 1 and lan[-1] == ("turn", {"value": 0})
+def order(wire):
+    """Collapse to the order of events, with brightness runs as (first, last)."""
+    out = []
+    for _, what, value in wire:
+        if what == "brightness":
+            if out and out[-1][0] == "b":
+                out[-1][1].append(value)
+            else:
+                out.append(["b", [value]])
+        elif not out or out[-1] != [what, value]:
+            out.append([what, value])
+    return out
 
 
-async def test_ring_interrupts_fade(hass, lan, web):
-    await setup(hass)
-    await hass.services.async_call("light", "turn_on", {"entity_id": PANEL, "color_temp_kelvin": 2700, "transition": 30}, blocking=True)
-    await asyncio.sleep(0.2)
-    lan.clear()
-    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
-    await asyncio.sleep(0.2)
-    assert lan == [BLACK, ("brightness", {"value": 100})] * 2  # nothing left of the fade
-    assert states(hass) == ("off", "on")
+async def run(hass, svc, entity, **data):
+    await hass.services.async_call("light", svc, {"entity_id": entity, **data}, blocking=True)
+
+
+async def test_fade_white_to_ring_and_back(hass, wire):
+    entry = await setup(hass)
+    f = entry.runtime_data
+    f.step = 0.005
+    await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700)
+    wire.clear()
+    await run(hass, "turn_on", RING, rgb_color=[0, 0, 255], transition=0.6)
+    assert states(hass) == ("off", "on")  # shown at once
+    await f._fade_task
+    o = order(wire)
+    assert [x[0] for x in o] == ["b", "colorwc", "b", "colorwc", "b", "ring", "b"]
+    down, up = o[0][1], o[-1][1]
+    assert down == sorted(down, reverse=True) and down[-1] == 1 and len(set(down)) > 25
+    assert o[4][1] == [1] and o[5][1] == (0, 0, 255)
+    assert up == sorted(up) and up[-1] == 100 and len(set(up)) > 25
+    wire.clear()
+    await run(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700, transition=0.6)
+    await f._fade_task
+    o = order(wire)
+    assert [x[0] for x in o] == ["b", "colorwc", "b"] and o[1][1] == 2700
+    assert o[0][1][-1] == 1 and o[2][1][0] == 1 and o[2][1] == sorted(o[2][1]) and o[2][1][-1] == 100
+
+
+async def test_ring_that_does_not_dim(hass, wire):
+    entry = await setup(hass)
+    f = entry.runtime_data
+    f.ring_dims = False
+    await call(hass, "turn_on", PANEL, color_temp_kelvin=2700)
+    wire.clear()
+    await run(hass, "turn_on", RING, rgb_color=[0, 0, 255], transition=0.3)
+    await f._fade_task
+    assert order(wire)[-1] == ["ring", (0, 0, 255)] and order(wire)[-2] == ["b", [100]]
+
+
+async def test_dim_and_fade_out(hass, wire):
+    entry = await setup(hass)
+    f = entry.runtime_data
+    await call(hass, "turn_on", PANEL, color_temp_kelvin=2700)
+    wire.clear()
+    await run(hass, "turn_on", PANEL, brightness_pct=30, transition=0.2)
+    await f._fade_task
+    [(_, v)] = order(wire)
+    assert v == sorted(v, reverse=True) and v[-1] == 30
+    await run(hass, "turn_off", PANEL, transition=0.2)
+    await f._fade_task
+    assert order(wire)[-1] == ["turn", 0] and f._percent == 1
+    wire.clear()
+    await call(hass, "turn_on", PANEL, brightness_pct=60, color_temp_kelvin=2700)
+    assert order(wire)[-1] in (["turn", 1], ["b", [60]]) and f._percent == 60
+
+
+async def test_new_command_cuts_a_fade_short(hass, wire):
+    """Play and pause in quick succession, at any point, must end up right."""
+    entry = await setup(hass)
+    f = entry.runtime_data
+    await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700)
+    for wait in (0.02, 0.12, 0.22, 0.27, 0.32, 0.4):
+        await run(hass, "turn_on", RING, rgb_color=[0, 0, 255], transition=0.3)
+        await asyncio.sleep(wait)
+        await run(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700, transition=0.3)
+        await f._fade_task
+        await hass.async_block_till_done(wait_background_tasks=True)
+        o = order(wire)
+        modes = [x for x in o if x[0] in ("colorwc", "ring")]
+        assert modes[-1] == ["colorwc", 2700], wait
+        assert [x for x in o if x[0] == "b"][-1][1][-1] == 100, wait
+        assert states(hass) == ("on", "off")
+    for wait in (0.02, 0.1, 0.2):
+        await run(hass, "turn_on", RING, rgb_color=[0, 0, 255], transition=0.1)
+        await f._fade_task
+        await run(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700, transition=0.3)
+        await asyncio.sleep(wait)
+        await run(hass, "turn_on", RING, rgb_color=[0, 0, 255], transition=0.1)
+        await f._fade_task
+        o = order(wire)
+        assert [x for x in o if x[0] in ("colorwc", "ring")][-1] == ["ring", (0, 0, 255)], wait
+        assert o[-1][1][-1] == 100 and states(hass) == ("off", "on")
+
+
+async def test_options(hass, lan, web):
+    entry = await setup(hass)
+    o = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(o["flow_id"], {"fade_curve": 1.8, "fade_step_ms": 60, "ring_dims": False})
+    await hass.async_block_till_done()
+    f = entry.runtime_data
+    assert (f.curve, f.step, f.ring_dims) == (1.8, 0.06, False)

@@ -7,16 +7,27 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_API_KEY, CONF_HOST, CONF_NAME
+from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .cloud import CloudAuthError, CloudError, ceiling_lights
 from .const import (
     CONF_CLOUD_DEVICE,
+    CONF_CURVE,
     CONF_FINGERPRINT,
+    CONF_RING_DIMS,
     CONF_SEGMENTS,
+    CONF_STEP,
+    DEFAULT_CURVE,
+    DEFAULT_STEP,
     DOMAIN,
     SUPPORTED_SKU,
 )
@@ -145,4 +156,44 @@ class SplitConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = error
         return self.async_show_form(
             step_id="reauth_confirm", data_schema=KEY_SCHEMA, errors=errors
+        )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> SplitOptionsFlow:
+        """Return the options flow."""
+        return SplitOptionsFlow()
+
+
+class SplitOptionsFlow(OptionsFlowWithReload):
+    """Fine-tune the fades."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the options."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        current = self.config_entry.options
+
+        def number(low: float, high: float, step: float) -> selector.NumberSelector:
+            return selector.NumberSelector(
+                selector.NumberSelectorConfig(min=low, max=high, step=step, mode="box")
+            )
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_CURVE, default=current.get(CONF_CURVE, DEFAULT_CURVE)
+                    ): number(1, 3, 0.1),
+                    vol.Required(
+                        CONF_STEP, default=current.get(CONF_STEP, DEFAULT_STEP)
+                    ): number(20, 500, 5),
+                    vol.Required(
+                        CONF_RING_DIMS, default=current.get(CONF_RING_DIMS, True)
+                    ): bool,
+                }
+            ),
         )

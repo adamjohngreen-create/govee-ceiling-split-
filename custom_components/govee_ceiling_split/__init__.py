@@ -9,7 +9,16 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .cloud import CloudRing
-from .const import CONF_CLOUD_DEVICE, CONF_FINGERPRINT, CONF_SEGMENTS
+from .const import (
+    CONF_CLOUD_DEVICE,
+    CONF_CURVE,
+    CONF_FINGERPRINT,
+    CONF_RING_DIMS,
+    CONF_SEGMENTS,
+    CONF_STEP,
+    DEFAULT_CURVE,
+    DEFAULT_STEP,
+)
 from .fixture import Fixture
 
 PLATFORMS = [Platform.LIGHT]
@@ -33,6 +42,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: SplitConfigEntry) -> boo
         ),
         lambda: entry.async_start_reauth(hass),
     )
+    fixture.curve = entry.options.get(CONF_CURVE, DEFAULT_CURVE)
+    fixture.step = entry.options.get(CONF_STEP, DEFAULT_STEP) / 1000
+    fixture.ring_dims = entry.options.get(CONF_RING_DIMS, True)
     entry.runtime_data = fixture
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     fixture.start()

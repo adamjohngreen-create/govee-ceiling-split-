@@ -4,17 +4,24 @@
       "user": {
         "title": "Split a ceiling light",
         "description": "Pick a light that Home Assistant has already found.",
-        "data": { "light": "Light", "name": "Name" }
+        "data": {
+          "light": "Light",
+          "name": "Name"
+        }
       },
       "key": {
         "title": "Govee API key",
         "description": "This light only takes ring commands through Govee's cloud. In the Govee Home app, open your profile's settings and choose Apply for API Key. Govee emails it to you.",
-        "data": { "api_key": "API key" }
+        "data": {
+          "api_key": "API key"
+        }
       },
       "reauth_confirm": {
         "title": "Govee API key",
         "description": "This light only takes ring commands through Govee's cloud. In the Govee Home app, open your profile's settings and choose Apply for API Key. Govee emails it to you.",
-        "data": { "api_key": "API key" }
+        "data": {
+          "api_key": "API key"
+        }
       }
     },
     "error": {
@@ -33,8 +40,29 @@
       "name": "Send a command",
       "description": "Sends one raw command to this light, for troubleshooting.",
       "fields": {
-        "route": { "name": "Route", "description": "Over the local network or through Govee's cloud." },
-        "command": { "name": "Command", "description": "Local: cmd and data. Cloud: type, instance and value." }
+        "route": {
+          "name": "Route",
+          "description": "Over the local network or through Govee's cloud."
+        },
+        "command": {
+          "name": "Command",
+          "description": "Local: cmd and data. Cloud: type, instance and value."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Fine-tune the fades",
+        "data": {
+          "fade_curve": "Curve",
+          "fade_step_ms": "Time between steps (ms)",
+          "ring_dims": "Fade the ring with the light's brightness"
+        },
+        "data_description": {
+          "fade_curve": "1 rises fastest at the dim end. Higher is gentler there, but shows the light's 1% steps more."
+        }
       }
     }
   }

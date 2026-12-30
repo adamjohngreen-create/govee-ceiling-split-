@@ -71,8 +71,7 @@ class SplitLight(RestoreEntity, LightEntity):
         self._key = key
         self._attr_name = name
         self._attr_icon = "mdi:circle-outline" if key == "ring" else "mdi:ceiling-light"
-        if key == "panel":  # the ring is too limited in commands to fade
-            self._attr_supported_features = LightEntityFeature.TRANSITION
+        self._attr_supported_features = LightEntityFeature.TRANSITION
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
@@ -134,7 +133,7 @@ class SplitLight(RestoreEntity, LightEntity):
                 MIN_KELVIN, min(MAX_KELVIN, int(kwargs[ATTR_COLOR_TEMP_KELVIN]))
             )
         if self._key == "ring":
-            await self._fixture.set_ring(True)
+            await self._fixture.set_ring(True, fade=kwargs.get(ATTR_TRANSITION, 0))
         else:
             only_dimmed = was_on and set(kwargs) - {ATTR_TRANSITION} == {ATTR_BRIGHTNESS}
             await self._fixture.set_panel(
@@ -144,7 +143,7 @@ class SplitLight(RestoreEntity, LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn this part off, leaving the other as it is."""
         if self._key == "ring":
-            await self._fixture.set_ring(False)
+            await self._fixture.set_ring(False, fade=kwargs.get(ATTR_TRANSITION, 0))
         else:
             await self._fixture.set_panel(False, fade=kwargs.get(ATTR_TRANSITION, 0))
 

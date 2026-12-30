@@ -12,11 +12,12 @@ other here. Only a coloured main light, which is dim, can join the ring.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 import json
 import logging
 import time
+from typing import Any
 
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
@@ -26,7 +27,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.util.color import color_temperature_to_rgb
 
 from .cloud import CloudAuthError, CloudError, CloudRateLimited, CloudRing
-from .const import BUILT_IN_DOMAIN
+from .const import BUILT_IN_DOMAIN, DEFAULT_CURVE, DEFAULT_STEP
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +39,6 @@ GAP = 0.15
 # Gathers quick changes, such as a dragged slider, into one cloud command.
 GATHER = 0.4
 RATE_LIMIT_WAIT = 20.0
-FADE_STEP = 0.06
 ATTEMPTS = 3
 # The built-in integration only polls, so its state lags behind our commands.
 SETTLE = 20.0
@@ -110,6 +110,9 @@ class Fixture:
         self.fingerprint = fingerprint
         self.cloud = cloud
         self._key_refused = key_refused
+        self.curve = DEFAULT_CURVE
+        self.step = DEFAULT_STEP / 1000
+        self.ring_dims = True  # whether the light's brightness also dims the ring
         self.ring = Part()
         self.panel = Part()
         self._powered = False
@@ -210,41 +213,63 @@ class Fixture:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _fade(self, target: int, seconds: float) -> None:
-        """Slide the brightness, evenly to the eye rather than to a meter."""
-        first, last = self._percent**0.5, target**0.5
-        begin = time.monotonic()
-        while (done := (time.monotonic() - begin) / seconds) < 1:
-            value = max(1, round((first + (last - first) * done) ** 2))
-            if value != self._percent:
-                self._percent = value
-                await self.send_lan(
-                    lan_message("brightness", {"value": value}), gap=0
-                )
-            await asyncio.sleep(FADE_STEP)
-        self._percent = target
-        await self.send_lan(*[lan_message("brightness", {"value": target})] * 2)
+        """Slide the brightness from where it is now."""
+        if self._percent != target:
+            first, last = (v ** (1 / self.curve) for v in (self._percent, target))
+            async with self._lan_lock:
+                transport = await self._open()
+                try:
+                    begin = time.monotonic()
+                    while (done := (time.monotonic() - begin) / seconds) < 1:
+                        value = round((first + (last - first) * done) ** self.curve)
+                        if value != self._percent:
+                            self._percent = max(1, value)
+                            transport.sendto(
+                                lan_message("brightness", {"value": self._percent})
+                            )
+                            self._last_sent = time.monotonic()
+                        await asyncio.sleep(self.step)
+                finally:
+                    transport.close()
+        await self._set_percent(target)
+
+    async def _set_percent(self, value: int) -> None:
+        self._percent = value
+        await self.send_lan(*[lan_message("brightness", {"value": value})] * 2, gap=0.05)
 
     @callback
-    def _start_fade(self, target: int, seconds: float) -> None:
+    def _in_background(self, change: Coroutine[Any, Any, None]) -> None:
+        """Run a slow change that a newer command can cut short."""
+
+        async def run() -> None:
+            try:
+                await change
+            except HomeAssistantError as err:
+                _LOGGER.warning("%s", err)
+
         self._fade_task = self.hass.async_create_background_task(
-            self._fade(target, seconds), "govee_ceiling_split fade"
+            run(), "govee_ceiling_split fade"
         )
+
+    async def _open(self) -> asyncio.DatagramTransport:
+        host = self._address()
+        try:
+            transport, _ = await self.hass.loop.create_datagram_endpoint(
+                asyncio.DatagramProtocol, remote_addr=(host, COMMAND_PORT)
+            )
+        except OSError as err:
+            raise HomeAssistantError(
+                f"Could not reach the light at {host}: {err}"
+            ) from err
+        return transport
 
     async def send_lan(self, *messages: bytes, gap: float | None = None) -> None:
         """Send messages to the light, spaced so that it keeps up."""
-        host = self._address()
         async with self._lan_lock:
-            try:
-                transport, _ = await self.hass.loop.create_datagram_endpoint(
-                    asyncio.DatagramProtocol, remote_addr=(host, COMMAND_PORT)
-                )
-            except OSError as err:
-                raise HomeAssistantError(
-                    f"Could not reach the light at {host}: {err}"
-                ) from err
+            transport = await self._open()
             try:
                 for item in messages:
-                    _LOGGER.debug("To %s: %s", host, item)
+                    _LOGGER.debug("To %s: %s", self.host, item)
                     transport.sendto(item)
                     self._last_sent = time.monotonic()
                     await asyncio.sleep(GAP if gap is None else gap)
@@ -274,10 +299,10 @@ class Fixture:
         r, g, b = (round(c * ring.level / 255) for c in rgb)
         return (r, g, b)
 
-    async def sync_ring(self) -> None:
+    async def sync_ring(self, gather: float | None = None) -> None:
         """Bring the ring to its wanted colour, if it may differ."""
         async with self._ring_lock:
-            await asyncio.sleep(GATHER)
+            await asyncio.sleep(GATHER if gather is None else gather)
             for attempt in range(1, ATTEMPTS + 1):
                 wanted = self.ring_colour()
                 if not self._powered or self._white or wanted == self._ring_shown:
@@ -300,17 +325,17 @@ class Fixture:
                         await self.send_lan(self._panel_colour())
                     return
 
-    async def _sync_ring_or_raise(self) -> None:
+    async def _sync_ring_or_raise(self, gather: float | None = None) -> None:
         try:
-            await self.sync_ring()
+            await self.sync_ring(gather)
         except CloudError as err:
             if isinstance(err, CloudAuthError):
                 self._key_refused()
             raise HomeAssistantError(f"The ring did not change: {err}") from err
 
-    async def _sync_ring_quietly(self) -> None:
+    async def _sync_ring_quietly(self, gather: float | None = None) -> None:
         try:
-            await self._sync_ring_or_raise()
+            await self._sync_ring_or_raise(gather)
         except HomeAssistantError as err:
             _LOGGER.warning("%s", err)
 
@@ -321,26 +346,30 @@ class Fixture:
     ) -> None:
         """Send the main light. White replaces the ring; a colour joins it."""
         await self._end_fade()
-        was_on = self.panel.on
-        if self.panel.on and not on:
-            self._before_off = (self.ring.on, True)
+        was_on, ring_was_on = self.panel.on, self.ring.on
+        if was_on and not on:
+            self._before_off = (ring_was_on, True)
         self.panel.on = on
         if self._white:
             self.ring.on = False
         self._notify()
         if not on and not self.ring.on:
             if was_on and fade:
-                await self._fade(1, fade)
-            await self._all_off()
+                self._in_background(self._fade_out(fade))
+            else:
+                await self._all_off()
             return
+        if on and fade:
+            if was_on and not recolour:
+                self._in_background(self._fade(percent(self.panel.level), fade))
+                return
+            if not was_on and self._white:
+                self._in_background(self._fade_to_white(fade, ring_was_on))
+                return
         messages = []
-        if on and fade and not was_on:
-            # Dim first, or the light would flash at its old brightness.
-            self._percent = 1
-            messages.append(lan_message("brightness", {"value": 1}))
         if recolour or not on:
             messages.append(self._panel_colour())
-        if on and not fade:
+        if on:
             self._percent = percent(self.panel.level)
             messages.append(brightness(self.panel.level))
         if not self._powered:
@@ -348,8 +377,6 @@ class Fixture:
             self._powered = True
         # Repeated, because the local network can lose a message.
         await self.send_lan(*messages, *messages)
-        if on and fade:
-            self._start_fade(percent(self.panel.level), fade)
         if self._white:
             self._ring_shown = BLACK
         elif recolour or not on:
@@ -359,30 +386,72 @@ class Fixture:
                 self._sync_ring_quietly(), "govee_ceiling_split ring"
             )
 
-    async def set_ring(self, on: bool) -> None:
+    async def set_ring(self, on: bool, fade: float = 0) -> None:
         """Send the ring. It replaces a white main light."""
         if not on or self._white:
             await self._end_fade()
         if self.ring.on and not on:
             self._before_off = (True, self.panel.on)
-        clear = on and (self._white or not self._powered)
-        if on and self._white:
+        was_white = self._white
+        clear = on and (was_white or not self._powered)
+        if on and was_white:
             self.panel.on = False
         self.ring.on = on
         self._notify()
         if not on and not self.panel.on:
-            await self._all_off()
+            if fade and self.ring_dims:
+                self._in_background(self._fade_out(fade))
+            else:
+                await self._all_off()
+            return
+        if clear and fade:
+            self._in_background(self._fade_to_ring(fade, was_white))
             return
         if clear:
-            # Black first, so the main light does not show through.
-            self._ring_shown = None
-            self._percent = 100
-            messages = [self._panel_colour(), brightness(255)]
-            if not self._powered:
-                messages.append(power(True))
-                self._powered = True
-            await self.send_lan(*messages, *messages)
+            await self._make_way(100)
         await self._sync_ring_or_raise()
+
+    async def _make_way(self, value: int) -> None:
+        """Go dark, ready for the ring. Otherwise the main light shows through."""
+        self._ring_shown = None
+        self._percent = value
+        messages = [self._panel_colour(), lan_message("brightness", {"value": value})]
+        if not self._powered:
+            messages.append(power(True))
+            self._powered = True
+        await self.send_lan(*messages, *messages, gap=0.08)
+
+    async def _fade_to_ring(self, seconds: float, was_white: bool) -> None:
+        if was_white and self._powered:
+            await self._fade(1, seconds / 2)
+        await self._make_way(1 if self.ring_dims else 100)
+        # Shielded: once on its way, a cloud command cannot be called back, and
+        # sync_ring repairs the white if that was asked for in the meantime.
+        await asyncio.shield(
+            self.hass.async_create_background_task(
+                self._sync_ring_quietly(0), "govee_ceiling_split ring"
+            )
+        )
+        if self.ring_dims:
+            await self._fade(100, seconds / 2)
+
+    async def _fade_to_white(self, seconds: float, from_ring: bool) -> None:
+        if from_ring and self.ring_dims and self._powered:
+            await self._fade(1, seconds / 4)
+            seconds *= 0.75
+        self._percent = 1
+        dim = lan_message("brightness", {"value": 1})
+        messages = [dim, self._panel_colour(), self._panel_colour(), dim]
+        if not self._powered:
+            messages.append(power(True))
+            self._powered = True
+        await self.send_lan(*messages, gap=0.05)
+        self._ring_shown = BLACK
+        await self._fade(percent(self.panel.level), seconds)
+
+    async def _fade_out(self, seconds: float) -> None:
+        await self._fade(1, seconds)
+        await self._all_off()
 
     async def _all_off(self) -> None:
         self._powered = False
