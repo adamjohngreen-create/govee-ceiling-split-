@@ -69,41 +69,82 @@ async def call(hass, svc, entity, **data):
     await hass.async_block_till_done(wait_background_tasks=True)
 
 
-async def test_full_story(hass, lan, web):
+BLACK = ("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 0})
+
+
+def white(k, pct):
+    return [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": k}), ("brightness", {"value": pct})]
+
+
+def states(hass):
+    return hass.states.get(PANEL).state, hass.states.get(RING).state
+
+
+async def test_white_and_ring_replace_each_other(hass, lan, web):
     await setup(hass)
     assert lan == [] and cloud(web) == []
-    # main light only: true white, local
     await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700)
-    half = [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 2700}), ("brightness", {"value": 100}), ("turn", {"value": 1})]
-    assert lan == half * 2
-    web.mock_calls.clear(); lan.clear()
-    # ring on: cloud only, the main light is not touched
-    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255], brightness_pct=100)
-    assert lan == [] and cloud(web) == ["b100", 255]
-    web.mock_calls.clear()
-    # dimming the main light needs no cloud call
+    assert lan == [*white(2700, 100), ("turn", {"value": 1})] * 2 and cloud(web) == []
+    for _ in range(2):
+        lan.clear(); web.mock_calls.clear()
+        # movie: one call, main light dark, no power cycle
+        await call(hass, "turn_on", RING, rgb_color=[0, 0, 255], brightness_pct=100)
+        assert lan == [BLACK] * 2 and cloud(web)[-1] == 255
+        assert states(hass) == ("off", "on")
+        lan.clear(); web.mock_calls.clear()
+        # back to white: never a ring command, it would end the white
+        await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700)
+        assert lan == white(2700, 100) * 2 and cloud(web) == []
+        assert states(hass) == ("on", "off")
+    lan.clear()
     await call(hass, "turn_on", PANEL, brightness_pct=30)
-    assert lan == [("brightness", {"value": 30})] * 2 and cloud(web) == []
+    assert lan == [("brightness", {"value": 30})] * 2
+    await call(hass, "turn_off", RING)  # already off: must not end the white
+    assert cloud(web) == [] and lan[-1][0] == "brightness"
     lan.clear()
-    # a new white puts the ring back afterwards
-    await call(hass, "turn_on", PANEL, color_temp_kelvin=4000)
-    assert lan[0][1]["colorTemInKelvin"] == 4000 and cloud(web) == [255]
-    web.mock_calls.clear(); lan.clear()
-    # main off, ring stays
     await call(hass, "turn_off", PANEL)
-    assert lan == [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 0})] * 2 and cloud(web) == [255]
-    assert hass.states.get(RING).state == "on" and hass.states.get(PANEL).state == "off"
-    web.mock_calls.clear(); lan.clear()
-    # last one off: power off, no cloud
-    await call(hass, "turn_off", RING)
     assert lan == [("turn", {"value": 0})] * 2 and cloud(web) == []
-    lan.clear()
-    # main light alone afterwards: the ring's old colour is cleared
-    await call(hass, "turn_on", PANEL)
-    assert ("turn", {"value": 1}) in lan and cloud(web) == [0]
+
+
+async def test_ring_then_off_then_white(hass, lan, web):
+    await setup(hass)
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    await call(hass, "turn_off", RING)
     web.mock_calls.clear()
-    await call(hass, "turn_on", PANEL, color_temp_kelvin=3000)
-    assert cloud(web) == []
+    await call(hass, "turn_on", PANEL, color_temp_kelvin=2700)
+    assert cloud(web) == [] and states(hass) == ("on", "off")
+
+
+async def test_coloured_main_joins_ring(hass, lan, web):
+    await setup(hass)
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    web.mock_calls.clear()
+    await call(hass, "turn_on", PANEL, rgb_color=[255, 0, 0])
+    assert cloud(web) == [255] and states(hass) == ("on", "on")
+    web.mock_calls.clear()
+    await call(hass, "turn_off", RING)
+    assert cloud(web) == [0] and states(hass) == ("on", "off")
+
+
+async def test_white_wins_over_a_ring_command_under_way(hass, lan, web):
+    entry = await setup(hass)
+    fixture = entry.runtime_data
+    started, go = asyncio.Event(), asyncio.Event()
+
+    async def slow(rgb):
+        started.set()
+        await go.wait()
+
+    fixture._ring_full = True
+    with patch.object(fixture.cloud, "colour", slow):
+        task = hass.async_create_task(call(hass, "turn_on", RING, rgb_color=[0, 0, 255]))
+        await started.wait()
+        await hass.services.async_call("light", "turn_on", {"entity_id": PANEL, "color_temp_kelvin": 2700}, blocking=True)
+        lan.clear()
+        go.set()
+        await task
+    assert lan == [white(2700, 100)[0]]
+    assert states(hass) == ("on", "off")
 
 
 async def test_ring_alone_from_off(hass, lan, web):
@@ -184,7 +225,7 @@ async def test_follows_builtin(hass, lan, web):
     er.async_get(hass).async_get_or_create("light", "govee_light_local", FP, suggested_object_id="h60a1")
     hass.states.async_set("light.h60a1", "on")
     entry = await setup(hass)
-    await call(hass, "turn_on", PANEL); await call(hass, "turn_on", RING)
+    await call(hass, "turn_on", RING); await call(hass, "turn_on", PANEL, rgb_color=[9, 9, 9])
     entry.runtime_data._last_sent = float("-inf")
     for state, want in (("off", "off"), ("on", "on"), ("unavailable", "on")):
         hass.states.async_set("light.h60a1", state)

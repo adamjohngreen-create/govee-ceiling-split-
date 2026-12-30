@@ -16,9 +16,9 @@ The key is stored in Home Assistant's own configuration storage and is only sent
 
 ## Good to know
 
-- The main light may glow faintly when only the ring is on.
+- **White or the ring, not both.** The light switches its ring off in white, and leaves white as soon as the ring is used. So turning on the ring turns off a white main light, and the other way round.
+- The main light can show a colour together with the ring, but its colour LEDs are dim.
 - White on the ring is mixed from colours.
-- Changing the main light's colour can disturb the ring, so the ring is sent again just after it.
 - Home Assistant shows what it last sent. On/off changes made elsewhere are followed; colours changed in the Govee app are not.
 
 Not affiliated with Govee. Local protocol facts come from [Galorhallen/govee-local-api](https://github.com/Galorhallen/govee-local-api).

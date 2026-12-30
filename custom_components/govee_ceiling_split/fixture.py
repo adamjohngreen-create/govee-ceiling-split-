@@ -3,6 +3,10 @@
 The main light is set over the local network, which only knows the light as a
 whole. This model ignores ring commands sent that way, so those go through
 Govee's cloud.
+
+True white and the ring cannot be on together: white switches the ring off, and
+any ring command takes the main light out of white. So each one replaces the
+other here. Only a coloured main light, which is dim, can join the ring.
 """
 
 from __future__ import annotations
@@ -216,6 +220,10 @@ class Fixture:
             return colour(panel.rgb)
         return colour(BLACK, panel.kelvin)
 
+    @property
+    def _white(self) -> bool:
+        return self.panel.on and self.panel.rgb is None
+
     # -- cloud -----------------------------------------------------------
 
     def ring_colour(self) -> RGB:
@@ -233,7 +241,7 @@ class Fixture:
             await asyncio.sleep(GATHER)
             for attempt in range(1, ATTEMPTS + 1):
                 wanted = self.ring_colour()
-                if not self._powered or wanted == self._ring_shown:
+                if not self._powered or self._white or wanted == self._ring_shown:
                     return
                 try:
                     if wanted != BLACK and not self._ring_full:
@@ -247,6 +255,10 @@ class Fixture:
                 else:
                     self._ring_shown = wanted
                     self._last_sent = time.monotonic()
+                    if self._white:
+                        # White was asked for while this command was under way.
+                        self._ring_shown = BLACK
+                        await self.send_lan(self._panel_colour())
                     return
 
     async def _sync_ring_or_raise(self) -> None:
@@ -266,14 +278,15 @@ class Fixture:
     # -- changes ---------------------------------------------------------
 
     async def set_panel(self, on: bool, recolour: bool = True) -> None:
-        """Send the main light, then put the ring back if that disturbed it."""
+        """Send the main light. White replaces the ring; a colour joins it."""
         if self.panel.on and not on:
             self._before_off = (self.ring.on, True)
         self.panel.on = on
+        if self._white:
+            self.ring.on = False
         self._notify()
         if not on and not self.ring.on:
-            self._powered = False
-            await self.send_lan(power(False), power(False))
+            await self._all_off()
             return
         messages = []
         if recolour or not on:
@@ -285,29 +298,37 @@ class Fixture:
             self._powered = True
         # Repeated, because the local network can lose a message.
         await self.send_lan(*messages, *messages)
-        if recolour or not on:
-            ring_was = self._ring_shown
+        if self._white:
+            self._ring_shown = BLACK
+        elif recolour or not on:
             if self.ring.on:
                 self._ring_shown = None
-            if self.ring.on or ring_was != BLACK:
-                self.hass.async_create_background_task(
-                    self._sync_ring_quietly(), "govee_ceiling_split ring"
-                )
+            self.hass.async_create_background_task(
+                self._sync_ring_quietly(), "govee_ceiling_split ring"
+            )
 
     async def set_ring(self, on: bool) -> None:
-        """Send the ring, leaving the main light alone."""
+        """Send the ring. It replaces a white main light."""
         if self.ring.on and not on:
             self._before_off = (True, self.panel.on)
+        clear = on and (self._white or not self._powered)
+        if on and self._white:
+            self.panel.on = False
         self.ring.on = on
         self._notify()
         if not on and not self.panel.on:
-            self._powered = False
-            await self.send_lan(power(False), power(False))
+            await self._all_off()
             return
-        if not self._powered:
-            # Black first, so the main light does not flash up.
-            self._powered = True
+        if clear:
+            # Black first, so the main light does not show through.
             self._ring_shown = None
-            messages = (self._panel_colour(), power(True))
+            messages = [self._panel_colour()]
+            if not self._powered:
+                messages.append(power(True))
+                self._powered = True
             await self.send_lan(*messages, *messages)
         await self._sync_ring_or_raise()
+
+    async def _all_off(self) -> None:
+        self._powered = False
+        await self.send_lan(power(False), power(False))
