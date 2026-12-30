@@ -390,3 +390,39 @@ async def test_options(hass, lan, web):
     await hass.async_block_till_done()
     f = entry.runtime_data
     assert (f.curve, f.step, f.ring_dims) == (1.8, 0.06, False)
+
+
+async def test_colour_joins_and_leaves_a_lit_ring_softly(hass, wire):
+    entry = await setup(hass)
+    f = entry.runtime_data
+    f.step = 0.005
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    for svc, data, want in (
+        ("turn_on", {"rgb_color": [255, 103, 8], "brightness_pct": 100}, ("on", "on")),
+        ("turn_off", {}, ("off", "on")),
+    ):
+        wire.clear()
+        await run(hass, svc, PANEL, transition=0.6, **data)
+        assert states(hass) == want
+        await f._fade_task
+        o = order(wire)
+        assert o[0][0] == "b" and o[0][1][-1] == 1
+        rings = [i for i, x in enumerate(o) if x[0] == "ring"]
+        assert len(rings) == 1 and o[rings[0]][1] == (0, 0, 255)
+        assert all(x[1] == [1] for x in o[1 : rings[0]] if x[0] == "b")  # dark while the ring is out
+        assert o[-1][1] == sorted(o[-1][1]) and o[-1][1][-1] == 100
+
+
+async def test_pause_play_in_quick_succession_keeps_the_ring(hass, wire):
+    entry = await setup(hass)
+    f = entry.runtime_data
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    for wait in (0.01, 0.08, 0.13, 0.17, 0.2, 0.25, 0.3):
+        await run(hass, "turn_on", PANEL, rgb_color=[255, 103, 8], transition=0.3)
+        await asyncio.sleep(wait)
+        await run(hass, "turn_off", PANEL, transition=0.3)
+        await f._fade_task
+        await hass.async_block_till_done(wait_background_tasks=True)
+        modes = [x for x in order(wire) if x[0] in ("colorwc", "ring")]
+        assert modes[-1] == ["ring", (0, 0, 255)] and f._percent == 100, wait
+        assert states(hass) == ("off", "on")

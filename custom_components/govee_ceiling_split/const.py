@@ -17,5 +17,5 @@ DEFAULT_STEP = 40
 
 SUPPORTED_SKU = "H60A1"
 
-MIN_KELVIN = 2200
+MIN_KELVIN = 2700  # hardware 1.04.03 stays at 2700 when asked for less
 MAX_KELVIN = 6500

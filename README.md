@@ -2,7 +2,7 @@
 
 Makes the ring and the main light of a Govee H60A1 two separate lights in Home Assistant.
 
-- **Main light:** set over your local network, with its real white LEDs, 2200 K to 6500 K.
+- **Main light:** set over your local network, with its real white LEDs, 2700 K to 6500 K.
 - **Ring:** set through Govee's official cloud API, because this model ignores ring commands sent locally. It needs internet and a free Govee API key, and Govee allows about 10 commands a minute per light.
 
 ## Install

@@ -120,6 +120,7 @@ class Fixture:
         self._fade_task: asyncio.Task[None] | None = None
         self._before_off = (False, True)
         self._ring_shown: RGB | None = None  # None: not known
+        self._wipes = 0  # counts commands that disturb the ring
         self._ring_full = False
         self._last_sent = float("-inf")
         self._lan_lock = asyncio.Lock()
@@ -307,6 +308,7 @@ class Fixture:
                 wanted = self.ring_colour()
                 if not self._powered or self._white or wanted == self._ring_shown:
                     return
+                wipes = self._wipes
                 try:
                     if wanted != BLACK and not self._ring_full:
                         await self.cloud.full_brightness()
@@ -317,7 +319,8 @@ class Fixture:
                         raise
                     await asyncio.sleep(RATE_LIMIT_WAIT)
                 else:
-                    self._ring_shown = wanted
+                    # If the ring was disturbed meanwhile, which came last is a guess.
+                    self._ring_shown = wanted if wipes == self._wipes else None
                     self._last_sent = time.monotonic()
                     if self._white:
                         # White was asked for while this command was under way.
@@ -366,6 +369,9 @@ class Fixture:
             if not was_on and self._white:
                 self._in_background(self._fade_to_white(fade, ring_was_on))
                 return
+        if fade and self.ring.on and self._powered:
+            self._in_background(self._fade_through(fade))
+            return
         messages = []
         if recolour or not on:
             messages.append(self._panel_colour())
@@ -378,8 +384,10 @@ class Fixture:
         # Repeated, because the local network can lose a message.
         await self.send_lan(*messages, *messages)
         if self._white:
+            self._wipes += 1
             self._ring_shown = BLACK
         elif recolour or not on:
+            self._wipes += 1
             if self.ring.on:
                 self._ring_shown = None
             self.hass.async_create_background_task(
@@ -412,7 +420,8 @@ class Fixture:
         await self._sync_ring_or_raise()
 
     async def _make_way(self, value: int) -> None:
-        """Go dark, ready for the ring. Otherwise the main light shows through."""
+        """Set the main light at this brightness, ready for the ring to be put back."""
+        self._wipes += 1
         self._ring_shown = None
         self._percent = value
         messages = [self._panel_colour(), lan_message("brightness", {"value": value})]
@@ -435,6 +444,21 @@ class Fixture:
         if self.ring_dims:
             await self._fade(100, seconds / 2)
 
+    async def _fade_through(self, seconds: float) -> None:
+        """Change the main light under a lit ring.
+
+        That blanks the ring until the cloud puts it back, so do it while dim.
+        """
+        await self._fade(1, seconds / 3)
+        await self._make_way(1)
+        await asyncio.shield(
+            self.hass.async_create_background_task(
+                self._sync_ring_quietly(0), "govee_ceiling_split ring"
+            )
+        )
+        target = percent(self.panel.level) if self.panel.on else 100
+        await self._fade(target, seconds * 2 / 3)
+
     async def _fade_to_white(self, seconds: float, from_ring: bool) -> None:
         if from_ring and self.ring_dims and self._powered:
             await self._fade(1, seconds / 4)
@@ -446,6 +470,7 @@ class Fixture:
             messages.append(power(True))
             self._powered = True
         await self.send_lan(*messages, gap=0.05)
+        self._wipes += 1
         self._ring_shown = BLACK
         await self._fade(percent(self.panel.level), seconds)
 
