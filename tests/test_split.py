@@ -31,7 +31,7 @@ def _custom(hass, enable_custom_integrations):
 def lan():
     out = []
 
-    async def send(self, *messages):
+    async def send(self, *messages, gap=None):
         out.extend((m["cmd"], m["data"]) for m in (json.loads(x)["msg"] for x in messages))
         self._last_sent = fx.time.monotonic()
 
@@ -89,7 +89,7 @@ async def test_white_and_ring_replace_each_other(hass, lan, web):
         lan.clear(); web.mock_calls.clear()
         # movie: one call, main light dark, no power cycle
         await call(hass, "turn_on", RING, rgb_color=[0, 0, 255], brightness_pct=100)
-        assert lan == [BLACK] * 2 and cloud(web)[-1] == 255
+        assert lan == [BLACK, ("brightness", {"value": 100})] * 2 and cloud(web)[-1] == 255
         assert states(hass) == ("off", "on")
         lan.clear(); web.mock_calls.clear()
         # back to white: never a ring command, it would end the white
@@ -150,7 +150,7 @@ async def test_white_wins_over_a_ring_command_under_way(hass, lan, web):
 async def test_ring_alone_from_off(hass, lan, web):
     await setup(hass)
     await call(hass, "turn_on", RING, rgb_color=[200, 0, 0], brightness=128)
-    assert lan[:2] == [("colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": 0}), ("turn", {"value": 1})]
+    assert lan[:3] == [BLACK, ("brightness", {"value": 100}), ("turn", {"value": 1})]
     assert cloud(web) == ["b100", 100 << 16]
 
 
@@ -256,3 +256,40 @@ async def test_real_udp(hass, socket_enabled, web):
         await asyncio.sleep(0.05)
     t.close()
     assert got == ["colorwc", "brightness", "turn"] * 2
+
+
+def levels(lan):
+    return [d["value"] for c, d in lan if c == "brightness"]
+
+
+async def test_fade_in_from_ring(hass, lan, web):
+    await setup(hass)
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    lan.clear(); web.mock_calls.clear()
+    with patch.object(fx, "FADE_STEP", 0.005):
+        await call(hass, "turn_on", PANEL, brightness_pct=100, color_temp_kelvin=2700, transition=0.4)
+    assert lan[0] == ("brightness", {"value": 1}) and lan[1] == white(2700, 1)[0]  # dim before white
+    v = levels(lan)
+    assert v == sorted(v) and v[-2:] == [100, 100] and len(set(v)) > 30
+    assert max(b - a for a, b in zip(v, v[1:])) <= 8
+    assert cloud(web) == [] and states(hass) == ("on", "off")
+    lan.clear()
+    with patch.object(fx, "FADE_STEP", 0.005):
+        await call(hass, "turn_on", PANEL, brightness_pct=30, transition=0.2)
+    v = levels(lan)
+    assert v == sorted(v, reverse=True) and v[-1] == 30 and {c for c, _ in lan} == {"brightness"}
+    lan.clear()
+    with patch.object(fx, "FADE_STEP", 0.005):
+        await call(hass, "turn_off", PANEL, transition=0.2)
+    assert levels(lan)[-1] == 1 and lan[-1] == ("turn", {"value": 0})
+
+
+async def test_ring_interrupts_fade(hass, lan, web):
+    await setup(hass)
+    await hass.services.async_call("light", "turn_on", {"entity_id": PANEL, "color_temp_kelvin": 2700, "transition": 30}, blocking=True)
+    await asyncio.sleep(0.2)
+    lan.clear()
+    await call(hass, "turn_on", RING, rgb_color=[0, 0, 255])
+    await asyncio.sleep(0.2)
+    assert lan == [BLACK, ("brightness", {"value": 100})] * 2  # nothing left of the fade
+    assert states(hass) == ("off", "on")

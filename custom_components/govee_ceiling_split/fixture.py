@@ -38,6 +38,7 @@ GAP = 0.15
 # Gathers quick changes, such as a dragged slider, into one cloud command.
 GATHER = 0.4
 RATE_LIMIT_WAIT = 20.0
+FADE_STEP = 0.06
 ATTEMPTS = 3
 # The built-in integration only polls, so its state lags behind our commands.
 SETTLE = 20.0
@@ -73,7 +74,12 @@ def colour(rgb: RGB, kelvin: int = 0) -> bytes:
 
 def brightness(level: int) -> bytes:
     """Set the brightness from Home Assistant's 0-255 scale."""
-    return lan_message("brightness", {"value": max(1, round(level / 255 * 100))})
+    return lan_message("brightness", {"value": percent(level)})
+
+
+def percent(level: int) -> int:
+    """Turn Home Assistant's 0-255 scale into the light's 1-100."""
+    return max(1, round(level / 255 * 100))
 
 
 def built_in_devices(hass: HomeAssistant) -> list:
@@ -107,6 +113,8 @@ class Fixture:
         self.ring = Part()
         self.panel = Part()
         self._powered = False
+        self._percent = 100  # the main light's last sent brightness
+        self._fade_task: asyncio.Task[None] | None = None
         self._before_off = (False, True)
         self._ring_shown: RGB | None = None  # None: not known
         self._ring_full = False
@@ -150,7 +158,10 @@ class Fixture:
 
     @callback
     def stop(self) -> None:
-        """Stop following."""
+        """Stop following, and end a fade."""
+        if self._fade_task:
+            self._fade_task.cancel()
+            self._fade_task = None
         while self._unsub:
             self._unsub.pop()()
         if self._pending:
@@ -191,7 +202,35 @@ class Fixture:
                 return getattr(device, "ip", None) or self.host
         return self.host
 
-    async def send_lan(self, *messages: bytes) -> None:
+    async def _end_fade(self) -> None:
+        """Make room for a newer command."""
+        if task := self._fade_task:
+            self._fade_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _fade(self, target: int, seconds: float) -> None:
+        """Slide the brightness, evenly to the eye rather than to a meter."""
+        first, last = self._percent**0.5, target**0.5
+        begin = time.monotonic()
+        while (done := (time.monotonic() - begin) / seconds) < 1:
+            value = max(1, round((first + (last - first) * done) ** 2))
+            if value != self._percent:
+                self._percent = value
+                await self.send_lan(
+                    lan_message("brightness", {"value": value}), gap=0
+                )
+            await asyncio.sleep(FADE_STEP)
+        self._percent = target
+        await self.send_lan(*[lan_message("brightness", {"value": target})] * 2)
+
+    @callback
+    def _start_fade(self, target: int, seconds: float) -> None:
+        self._fade_task = self.hass.async_create_background_task(
+            self._fade(target, seconds), "govee_ceiling_split fade"
+        )
+
+    async def send_lan(self, *messages: bytes, gap: float | None = None) -> None:
         """Send messages to the light, spaced so that it keeps up."""
         host = self._address()
         async with self._lan_lock:
@@ -208,7 +247,7 @@ class Fixture:
                     _LOGGER.debug("To %s: %s", host, item)
                     transport.sendto(item)
                     self._last_sent = time.monotonic()
-                    await asyncio.sleep(GAP)
+                    await asyncio.sleep(GAP if gap is None else gap)
             finally:
                 transport.close()
 
@@ -277,8 +316,12 @@ class Fixture:
 
     # -- changes ---------------------------------------------------------
 
-    async def set_panel(self, on: bool, recolour: bool = True) -> None:
+    async def set_panel(
+        self, on: bool, recolour: bool = True, fade: float = 0
+    ) -> None:
         """Send the main light. White replaces the ring; a colour joins it."""
+        await self._end_fade()
+        was_on = self.panel.on
         if self.panel.on and not on:
             self._before_off = (self.ring.on, True)
         self.panel.on = on
@@ -286,18 +329,27 @@ class Fixture:
             self.ring.on = False
         self._notify()
         if not on and not self.ring.on:
+            if was_on and fade:
+                await self._fade(1, fade)
             await self._all_off()
             return
         messages = []
+        if on and fade and not was_on:
+            # Dim first, or the light would flash at its old brightness.
+            self._percent = 1
+            messages.append(lan_message("brightness", {"value": 1}))
         if recolour or not on:
             messages.append(self._panel_colour())
-        if on:
+        if on and not fade:
+            self._percent = percent(self.panel.level)
             messages.append(brightness(self.panel.level))
         if not self._powered:
             messages.append(power(True))
             self._powered = True
         # Repeated, because the local network can lose a message.
         await self.send_lan(*messages, *messages)
+        if on and fade:
+            self._start_fade(percent(self.panel.level), fade)
         if self._white:
             self._ring_shown = BLACK
         elif recolour or not on:
@@ -309,6 +361,8 @@ class Fixture:
 
     async def set_ring(self, on: bool) -> None:
         """Send the ring. It replaces a white main light."""
+        if not on or self._white:
+            await self._end_fade()
         if self.ring.on and not on:
             self._before_off = (True, self.panel.on)
         clear = on and (self._white or not self._powered)
@@ -322,7 +376,8 @@ class Fixture:
         if clear:
             # Black first, so the main light does not show through.
             self._ring_shown = None
-            messages = [self._panel_colour()]
+            self._percent = 100
+            messages = [self._panel_colour(), brightness(255)]
             if not self._powered:
                 messages.append(power(True))
                 self._powered = True

@@ -11,8 +11,10 @@ from homeassistant.components.light import (
     ATTR_COLOR_MODE,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
@@ -69,6 +71,8 @@ class SplitLight(RestoreEntity, LightEntity):
         self._key = key
         self._attr_name = name
         self._attr_icon = "mdi:circle-outline" if key == "ring" else "mdi:ceiling-light"
+        if key == "panel":  # the ring is too limited in commands to fade
+            self._attr_supported_features = LightEntityFeature.TRANSITION
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
@@ -132,15 +136,17 @@ class SplitLight(RestoreEntity, LightEntity):
         if self._key == "ring":
             await self._fixture.set_ring(True)
         else:
-            only_dimmed = was_on and set(kwargs) == {ATTR_BRIGHTNESS}
-            await self._fixture.set_panel(True, recolour=not only_dimmed)
+            only_dimmed = was_on and set(kwargs) - {ATTR_TRANSITION} == {ATTR_BRIGHTNESS}
+            await self._fixture.set_panel(
+                True, recolour=not only_dimmed, fade=kwargs.get(ATTR_TRANSITION, 0)
+            )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn this part off, leaving the other as it is."""
         if self._key == "ring":
             await self._fixture.set_ring(False)
         else:
-            await self._fixture.set_panel(False)
+            await self._fixture.set_panel(False, fade=kwargs.get(ATTR_TRANSITION, 0))
 
     async def async_send_command(self, route: str, command: dict[str, Any]) -> None:
         """Send one raw command, for troubleshooting."""
